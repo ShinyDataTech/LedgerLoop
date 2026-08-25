@@ -18,7 +18,13 @@ from enum import Enum
 from typing import Any, TypeVar
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+
+from core.errors import (
+    LLMRequestError,
+    LLMResponseError,
+    StructuredOutputError,
+)
 
 logger = logging.getLogger("LoopGraph.Harness")
 
@@ -127,7 +133,11 @@ class DeepSeekHarness(LLMHarness):
 
     Supports DeepSeek-V3 / DeepSeek-R1 inference via OpenAI-compatible endpoints.
     Features robust retry logic with exponential backoff and jitter, token tracking,
-    and a high-fidelity synthetic mock fallback when DEEPSEEK_API_KEY is not set.
+    and an explicit synthetic simulation mode when DEEPSEEK_API_KEY is not set.
+
+    Live requests that keep failing raise LLMRequestError. Substituting synthetic
+    output after a live failure is opt-in via fallback_to_simulation, because silently
+    recording mock completions as real inference corrupts the audit trail.
     """
 
     def __init__(
@@ -139,6 +149,7 @@ class DeepSeekHarness(LLMHarness):
         timeout_seconds: float = 60.0,
         max_retries: int = 3,
         mock_mode: bool = False,
+        fallback_to_simulation: bool = False,
     ) -> None:
         self.api_key = api_key or os.getenv("DEEPSEEK_API_KEY")
         self.base_url = base_url.rstrip("/")
@@ -147,6 +158,7 @@ class DeepSeekHarness(LLMHarness):
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.mock_mode = mock_mode or (not bool(self.api_key))
+        self.fallback_to_simulation = fallback_to_simulation
 
         if self.mock_mode and not mock_mode and not self.api_key:
             logger.info(
@@ -182,48 +194,69 @@ class DeepSeekHarness(LLMHarness):
 
         url = f"{self.base_url}/chat/completions"
 
-        last_exception: Exception | None = None
+        last_error: Exception | None = None
         for attempt in range(self.max_retries):
             try:
                 async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
                     resp = await client.post(url, json=payload, headers=headers)
                     if resp.status_code == 200:
-                        data = resp.json()
-                        latency_ms = (time.perf_counter() - start_time) * 1000.0
-                        choice = data["choices"][0]
-                        usage_raw = data.get("usage", {})
-                        usage = TokenUsage.calculate_cost(
-                            prompt_tokens=usage_raw.get("prompt_tokens", 0),
-                            completion_tokens=usage_raw.get("completion_tokens", 0),
+                        return self._parse_completion(resp, start_time)
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        last_error = LLMRequestError(
+                            f"DeepSeek API returned retryable HTTP {resp.status_code}: {resp.text[:500]}"
                         )
-                        return LLMResponse(
-                            content=choice["message"]["content"],
-                            model=data.get("model", self.model),
-                            usage=usage,
-                            latency_ms=latency_ms,
-                            finish_reason=choice.get("finish_reason", "stop"),
-                            raw_response=data,
-                        )
-                    elif resp.status_code in (429, 500, 502, 503, 504):
                         backoff = (2**attempt) + random.uniform(0.1, 0.5)
                         logger.warning(
                             f"DeepSeek API HTTP {resp.status_code}. Retrying in {backoff:.2f}s (attempt {attempt + 1}/{self.max_retries})"
                         )
                         await asyncio.sleep(backoff)
-                    else:
-                        resp.raise_for_status()
+                        continue
+                    raise LLMRequestError(
+                        f"DeepSeek API returned HTTP {resp.status_code}: {resp.text[:500]}"
+                    )
             except httpx.RequestError as exc:
-                last_exception = exc
+                last_error = exc
                 backoff = (2**attempt) + random.uniform(0.1, 0.5)
                 logger.warning(
                     f"Network error communicating with DeepSeek: {exc}. Retrying in {backoff:.2f}s..."
                 )
                 await asyncio.sleep(backoff)
 
-        logger.error(
-            f"DeepSeek API call failed after {self.max_retries} attempts: {last_exception}. Falling back to simulation."
+        if self.fallback_to_simulation:
+            logger.error(
+                f"DeepSeek API call failed after {self.max_retries} attempts: {last_error}. "
+                "Falling back to simulation (fallback_to_simulation=True)."
+            )
+            return await self._simulate_deepseek_generation(messages, temp, start_time)
+
+        raise LLMRequestError(
+            f"DeepSeek API call failed after {self.max_retries} attempts."
+        ) from last_error
+
+    def _parse_completion(self, resp: httpx.Response, start_time: float) -> LLMResponse:
+        """Decode a 200 OK chat completion payload, surfacing malformed responses."""
+        try:
+            data = resp.json()
+            choice = data["choices"][0]
+            content = choice["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise LLMResponseError(
+                f"Malformed DeepSeek completion payload: {exc}. Body: {resp.text[:500]}"
+            ) from exc
+
+        usage_raw = data.get("usage") or {}
+        usage = TokenUsage.calculate_cost(
+            prompt_tokens=usage_raw.get("prompt_tokens", 0),
+            completion_tokens=usage_raw.get("completion_tokens", 0),
         )
-        return await self._simulate_deepseek_generation(messages, temp, start_time)
+        return LLMResponse(
+            content=content,
+            model=data.get("model", self.model),
+            usage=usage,
+            latency_ms=(time.perf_counter() - start_time) * 1000.0,
+            finish_reason=choice.get("finish_reason", "stop"),
+            raw_response=data,
+        )
 
     async def generate_structured(
         self,
@@ -260,12 +293,17 @@ class DeepSeekHarness(LLMHarness):
             parsed_data = json.loads(cleaned_json_str)
             validated_obj = response_model.model_validate(parsed_data)
             return validated_obj, response
-        except Exception as err:
+        except (ValueError, ValidationError) as err:
             logger.warning(
                 f"Failed to parse LLM structured output directly: {err}. Attempting sanitization."
             )
-            fixed_obj = self._salvage_schema_instance(response_model, response.content)
-            return fixed_obj, response
+            salvaged = self._salvage_schema_instance(response_model, response.content)
+            if salvaged is None:
+                raise StructuredOutputError(
+                    f"Could not parse LLM output into {response_model.__name__}: {err}. "
+                    f"Raw content: {response.content[:500]}"
+                ) from err
+            return salvaged, response
 
     async def health_check(self) -> bool:
         """Check DeepSeek API connection or simulation readiness."""
@@ -278,7 +316,8 @@ class DeepSeekHarness(LLMHarness):
                     headers={"Authorization": f"Bearer {self.api_key}"},
                 )
                 return res.status_code == 200
-        except Exception:
+        except httpx.HTTPError as exc:
+            logger.warning(f"DeepSeek health check failed: {exc}")
             return False
 
     def _extract_json_substring(self, text: str) -> str:
@@ -300,18 +339,21 @@ class DeepSeekHarness(LLMHarness):
 
     def _salvage_schema_instance(
         self, model_cls: type[T], raw_text: str
-    ) -> T:
-        """Construct a minimal valid instance if JSON parsing suffered severe formatting issues."""
+    ) -> T | None:
+        """Re-parse the outermost JSON object of a malformed response.
+
+        Returns None when no valid instance can be recovered, so the caller raises
+        instead of fabricating an unvalidated placeholder object.
+        """
+        left = raw_text.find("{")
+        right = raw_text.rfind("}")
+        if left == -1 or right <= left:
+            return None
         try:
-            left = raw_text.find("{")
-            right = raw_text.rfind("}")
-            if left != -1 and right != -1 and right > left:
-                return model_cls.model_validate_json(raw_text[left : right + 1])
-        except Exception:
-            pass
-        return model_cls.model_construct(
-            summary="Extracted from raw text", content=raw_text
-        )
+            return model_cls.model_validate_json(raw_text[left : right + 1])
+        except (ValueError, ValidationError) as exc:
+            logger.warning(f"Salvage parse into {model_cls.__name__} failed: {exc}")
+            return None
 
     async def _simulate_deepseek_generation(
         self, messages: list[LLMMessage], temperature: float, start_time: float
@@ -533,25 +575,37 @@ class OllamaHarness(LLMHarness):
         if temperature is not None:
             payload["options"] = {"temperature": temperature}
 
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-            resp = await client.post(f"{self.base_url}/api/chat", json=payload)
-            resp.raise_for_status()
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                resp = await client.post(f"{self.base_url}/api/chat", json=payload)
+                resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise LLMRequestError(
+                f"Ollama request to {self.base_url}/api/chat failed: {exc}"
+            ) from exc
+
+        try:
             data = resp.json()
-            latency_ms = (time.perf_counter() - start_time) * 1000.0
-            usage = TokenUsage(
-                prompt_tokens=data.get("prompt_eval_count", 0),
-                completion_tokens=data.get("eval_count", 0),
-                total_tokens=data.get("prompt_eval_count", 0)
-                + data.get("eval_count", 0),
-                estimated_cost_usd=0.0,
-            )
-            return LLMResponse(
-                content=data["message"]["content"],
-                model=self.model,
-                usage=usage,
-                latency_ms=latency_ms,
-                raw_response=data,
-            )
+            content = data["message"]["content"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise LLMResponseError(
+                f"Malformed Ollama completion payload: {exc}. Body: {resp.text[:500]}"
+            ) from exc
+
+        latency_ms = (time.perf_counter() - start_time) * 1000.0
+        usage = TokenUsage(
+            prompt_tokens=data.get("prompt_eval_count", 0),
+            completion_tokens=data.get("eval_count", 0),
+            total_tokens=data.get("prompt_eval_count", 0) + data.get("eval_count", 0),
+            estimated_cost_usd=0.0,
+        )
+        return LLMResponse(
+            content=content,
+            model=self.model,
+            usage=usage,
+            latency_ms=latency_ms,
+            raw_response=data,
+        )
 
     async def generate_structured(
         self,
@@ -561,23 +615,30 @@ class OllamaHarness(LLMHarness):
         **kwargs: Any,
     ) -> tuple[T, LLMResponse]:
         schema_json = json.dumps(response_model.model_json_schema())
-        messages.insert(
-            0,
+        augmented_messages = [
             LLMMessage(
                 role=Role.SYSTEM,
                 content=f"Respond strictly in JSON matching schema: {schema_json}",
             ),
-        )
-        resp = await self.generate(messages, temperature=temperature, **kwargs)
-        parsed = json.loads(resp.content)
-        return response_model.model_validate(parsed), resp
+            *messages,
+        ]
+        resp = await self.generate(augmented_messages, temperature=temperature, **kwargs)
+        try:
+            parsed = json.loads(resp.content)
+            return response_model.model_validate(parsed), resp
+        except (ValueError, ValidationError) as exc:
+            raise StructuredOutputError(
+                f"Could not parse Ollama output into {response_model.__name__}: {exc}. "
+                f"Raw content: {resp.content[:500]}"
+            ) from exc
 
     async def health_check(self) -> bool:
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 res = await client.get(f"{self.base_url}/api/tags")
                 return res.status_code == 200
-        except Exception:
+        except httpx.HTTPError as exc:
+            logger.warning(f"Ollama health check failed: {exc}")
             return False
 
 
@@ -612,8 +673,14 @@ class MockLLMHarness(LLMHarness):
         **kwargs: Any,
     ) -> tuple[T, LLMResponse]:
         resp = await self.generate(messages, temperature=temperature, **kwargs)
-        data = json.loads(resp.content)
-        return response_model.model_validate(data), resp
+        try:
+            data = json.loads(resp.content)
+            return response_model.model_validate(data), resp
+        except (ValueError, ValidationError) as exc:
+            raise StructuredOutputError(
+                f"Programmed mock response is not valid {response_model.__name__}: {exc}. "
+                f"Raw content: {resp.content[:500]}"
+            ) from exc
 
     async def health_check(self) -> bool:
         return True

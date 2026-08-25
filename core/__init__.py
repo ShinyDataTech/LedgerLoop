@@ -4,6 +4,16 @@ Production-grade, fault-tolerant Agentic FSM / Directed Graph lifecycle manager
 with immutable event-sourcing SQLite backend and harness-neutral adapter architecture.
 """
 
+from core.errors import (
+    GraphExecutionError,
+    HarnessError,
+    LLMRequestError,
+    LLMResponseError,
+    LoopGraphError,
+    NodeExecutionError,
+    StateStoreError,
+    StructuredOutputError,
+)
 from core.harness import (
     DeepSeekHarness,
     LLMHarness,
@@ -40,6 +50,15 @@ from core.graph import (
 )
 
 __all__ = [
+    # Errors
+    "LoopGraphError",
+    "StateStoreError",
+    "HarnessError",
+    "LLMRequestError",
+    "LLMResponseError",
+    "StructuredOutputError",
+    "NodeExecutionError",
+    "GraphExecutionError",
     # Harness
     "LLMHarness",
     "DeepSeekHarness",

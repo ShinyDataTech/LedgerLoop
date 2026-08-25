@@ -6,15 +6,19 @@ Enforces event sourcing, immutability triggers, tree-based parent linkage, and r
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+
+from core.errors import StateStoreError
 
 
 class NodeStatus(str, Enum):
@@ -118,18 +122,28 @@ class StateRecord(BaseModel):
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> StateRecord:
-        """Hydrate record from SQLite row."""
-        return cls(
-            state_id=row["state_id"],
-            graph_run_id=row["graph_run_id"],
-            parent_state_id=row["parent_state_id"],
-            node_name=row["node_name"],
-            status=NodeStatus(row["status"]),
-            payload=StatePayload.model_validate_json(row["payload_json"]),
-            telemetry=TelemetryRecord.model_validate_json(row["telemetry_json"]),
-            step_index=row["step_index"],
-            created_at=datetime.fromisoformat(row["created_at"]),
-        )
+        """Hydrate record from SQLite row.
+
+        Raises:
+            StateStoreError: if the persisted row cannot be decoded, so corrupt
+                ledger entries surface instead of being skipped.
+        """
+        try:
+            return cls(
+                state_id=row["state_id"],
+                graph_run_id=row["graph_run_id"],
+                parent_state_id=row["parent_state_id"],
+                node_name=row["node_name"],
+                status=NodeStatus(row["status"]),
+                payload=StatePayload.model_validate_json(row["payload_json"]),
+                telemetry=TelemetryRecord.model_validate_json(row["telemetry_json"]),
+                step_index=row["step_index"],
+                created_at=datetime.fromisoformat(row["created_at"]),
+            )
+        except (ValidationError, ValueError, IndexError, KeyError) as exc:
+            raise StateStoreError(
+                f"Corrupt state row could not be decoded: {exc}"
+            ) from exc
 
 
 class SQLiteStateStore:
@@ -141,7 +155,12 @@ class SQLiteStateStore:
 
     def __init__(self, db_path: str | Path = "loopgraph_states.db") -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise StateStoreError(
+                f"Could not create ledger directory '{self.db_path.parent}': {exc}"
+            ) from exc
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
@@ -153,9 +172,22 @@ class SQLiteStateStore:
         conn.execute("PRAGMA synchronous = NORMAL;")
         return conn
 
+    @contextlib.contextmanager
+    def _connect(self, operation: str) -> Iterator[sqlite3.Connection]:
+        """Open a connection, translate sqlite failures, and always close the handle."""
+        conn = self._get_connection()
+        try:
+            yield conn
+        except sqlite3.Error as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
+            raise StateStoreError(f"SQLite failure during {operation}: {exc}") from exc
+        finally:
+            conn.close()
+
     def _init_db(self) -> None:
         """Initialize append-only schema and immutable audit triggers."""
-        with self._get_connection() as conn:
+        with self._connect("schema initialization") as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS states (
@@ -189,10 +221,17 @@ class SQLiteStateStore:
                 END;
                 """
             )
+            conn.commit()
 
     def append_state(self, record: StateRecord) -> StateRecord:
-        """Append an immutable state record (INSERT only)."""
-        with self._get_connection() as conn:
+        """Append an immutable state record (INSERT only).
+
+        Raises:
+            StateStoreError: if the insert is rejected (duplicate id, unknown
+                parent, disk failure). The write is never reported as successful
+                when SQLite refused it.
+        """
+        with self._connect(f"append of state '{record.state_id}'") as conn:
             conn.execute(
                 """
                 INSERT INTO states (
@@ -207,7 +246,7 @@ class SQLiteStateStore:
 
     def get_state(self, state_id: str) -> StateRecord | None:
         """Fetch a specific state record by ID."""
-        with self._get_connection() as conn:
+        with self._connect(f"lookup of state '{state_id}'") as conn:
             cursor = conn.execute(
                 "SELECT * FROM states WHERE state_id = ?", (state_id,)
             )
@@ -216,7 +255,7 @@ class SQLiteStateStore:
 
     def get_latest_state(self, graph_run_id: str) -> StateRecord | None:
         """Fetch the most recent state record for a run (highest step_index and latest creation)."""
-        with self._get_connection() as conn:
+        with self._connect(f"latest-state lookup for run '{graph_run_id}'") as conn:
             cursor = conn.execute(
                 """
                 SELECT * FROM states
@@ -231,7 +270,7 @@ class SQLiteStateStore:
 
     def get_state_history(self, graph_run_id: str) -> list[StateRecord]:
         """Fetch chronological execution history for a run."""
-        with self._get_connection() as conn:
+        with self._connect(f"history lookup for run '{graph_run_id}'") as conn:
             cursor = conn.execute(
                 """
                 SELECT * FROM states
@@ -281,7 +320,9 @@ class SQLiteStateStore:
         """
         target_state = self.get_state(target_state_id)
         if not target_state:
-            raise ValueError(f"Target state {target_state_id} not found in database.")
+            raise StateStoreError(
+                f"Target state {target_state_id} not found in database."
+            )
 
         latest_state = self.get_latest_state(graph_run_id)
         next_step = (latest_state.step_index + 1) if latest_state else 1

@@ -7,7 +7,6 @@ Human-in-the-Loop (HITL) pause/resume, and immutable tree-branching rollback orc
 from __future__ import annotations
 
 import ast
-import asyncio
 import logging
 import uuid
 from abc import ABC, abstractmethod
@@ -15,7 +14,8 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, Field
 
-from core.harness import LLMHarness, LLMMessage, Role, TokenUsage
+from core.errors import GraphExecutionError, NodeExecutionError, StateStoreError
+from core.harness import LLMHarness, LLMMessage, Role
 from core.state import (
     FeedbackDecision,
     GraphStatus,
@@ -183,6 +183,13 @@ class VerifyNode(Node):
         except SyntaxError as e:
             syntax_ok = False
             ast_error = f"AST Syntax Error at line {e.lineno}: {e.msg}"
+        except ValueError as e:
+            # e.g. source containing null bytes: still a verification failure,
+            # but not a SyntaxError, so it must be reported rather than crash the run.
+            syntax_ok = False
+            ast_error = f"AST Parse Error: {e}"
+        if not syntax_ok:
+            logger.warning(f"[{self.name}] Verification failed: {ast_error}")
 
         # Step 2: Backtest simulation check
         sim_metrics = {
@@ -579,7 +586,6 @@ class Supervisor:
             reason=reason,
             reviewer_feedback=reviewer_feedback,
         )
-        target_node = rollback_state.node_name
 
         # Determine which node to resume from after rollback
         # If rolled back to a Plan/Code/Verify node, we branch to SelfImprove or re-run target node
@@ -587,8 +593,16 @@ class Supervisor:
             resumption_node = "SelfImprove"
         else:
             target_st = self.store.get_state(target_state_id)
-            resumption_node = target_st.node_name if target_st else (self.graph.entry_point or "Plan")
+            if target_st is None:
+                raise StateStoreError(
+                    f"Rollback target '{target_state_id}' disappeared from the ledger; "
+                    "cannot determine a resumption node."
+                )
+            resumption_node = target_st.node_name
 
+        logger.info(
+            f"Rollback branch '{rollback_state.state_id}' created. Resuming at '{resumption_node}'."
+        )
         return await self._execute_loop(graph_run_id, resumption_node)
 
     async def _execute_loop(
@@ -603,18 +617,27 @@ class Supervisor:
 
             latest_state = self.store.get_latest_state(graph_run_id)
             if not latest_state:
-                raise RuntimeError("Corrupted graph execution: latest state missing.")
+                raise GraphExecutionError(
+                    f"Corrupted graph execution: no state found for run '{graph_run_id}'."
+                )
 
             node_instance = self.graph.nodes.get(current_node_name)
             if not node_instance:
-                raise KeyError(
+                raise GraphExecutionError(
                     f"Node '{current_node_name}' not found in graph definition."
                 )
 
-            # Execute discrete node
-            next_payload, node_status, telemetry, routing_key = (
-                await node_instance.execute(latest_state, self.harness)
-            )
+            # Execute discrete node. Any failure is recorded in the ledger as a
+            # FAILED state and then propagated to the caller.
+            try:
+                next_payload, node_status, telemetry, routing_key = (
+                    await node_instance.execute(latest_state, self.harness)
+                )
+            except Exception as exc:
+                self._record_failure(graph_run_id, current_node_name, latest_state, exc)
+                raise NodeExecutionError(
+                    current_node_name, graph_run_id, exc
+                ) from exc
 
             # Save state immediately to SQLite (Append-Only Event Sourcing)
             new_step_index = latest_state.step_index + 1
@@ -648,8 +671,48 @@ class Supervisor:
                 persisted_state, current_node_name, routing_key
             )
 
-        latest = self.store.get_latest_state(graph_run_id)
-        return latest  # type: ignore
+        raise GraphExecutionError(
+            f"Run '{graph_run_id}' exceeded the step budget of {self.max_steps} steps "
+            f"without reaching a finish point or pause (stalled at '{current_node_name}'). "
+            "The graph is likely cycling; inspect the state ledger for the loop."
+        )
+
+    def _record_failure(
+        self,
+        graph_run_id: str,
+        node_name: str,
+        latest_state: StateRecord,
+        exc: BaseException,
+    ) -> None:
+        """Persist a FAILED state so the ledger records the failure before it propagates."""
+        logger.error(
+            f"Node '{node_name}' raised {type(exc).__name__}: {exc}", exc_info=exc
+        )
+        failure_payload = latest_state.payload.model_copy(deep=True)
+        failure_payload.metadata["failure"] = {
+            "node": node_name,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+        try:
+            self.store.append_state(
+                StateRecord(
+                    graph_run_id=graph_run_id,
+                    parent_state_id=latest_state.state_id,
+                    node_name=node_name,
+                    status=NodeStatus.FAILED,
+                    payload=failure_payload,
+                    telemetry=TelemetryRecord(model_name="supervisor_failure"),
+                    step_index=latest_state.step_index + 1,
+                )
+            )
+        except StateStoreError as store_exc:
+            # Never mask the original node failure with a persistence failure.
+            logger.error(
+                f"Could not persist FAILED state for node '{node_name}' in run "
+                f"'{graph_run_id}': {store_exc}",
+                exc_info=store_exc,
+            )
 
     def _resolve_next_node(
         self, state: StateRecord, current_node_name: str, routing_key: str | None
