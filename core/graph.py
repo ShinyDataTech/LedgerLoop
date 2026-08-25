@@ -96,14 +96,7 @@ class PlanNode(Node):
         new_payload.plan = plan_obj.model_dump()
         new_payload.metadata["last_planned_at"] = resp.latency_ms
 
-        telemetry = TelemetryRecord(
-            prompt_tokens=resp.usage.prompt_tokens,
-            completion_tokens=resp.usage.completion_tokens,
-            total_tokens=resp.usage.total_tokens,
-            cost_usd=resp.usage.estimated_cost_usd,
-            latency_ms=resp.latency_ms,
-            model_name=resp.model,
-        )
+        telemetry = TelemetryRecord.from_llm_response(resp)
 
         return new_payload, NodeStatus.COMPLETED, telemetry, "default"
 
@@ -151,14 +144,7 @@ class GenerateCodeNode(Node):
         new_payload.metadata["entrypoint_class"] = code_obj.entrypoint_class
         new_payload.metadata["dependencies"] = code_obj.dependencies
 
-        telemetry = TelemetryRecord(
-            prompt_tokens=resp.usage.prompt_tokens,
-            completion_tokens=resp.usage.completion_tokens,
-            total_tokens=resp.usage.total_tokens,
-            cost_usd=resp.usage.estimated_cost_usd,
-            latency_ms=resp.latency_ms,
-            model_name=resp.model,
-        )
+        telemetry = TelemetryRecord.from_llm_response(resp)
 
         return new_payload, NodeStatus.COMPLETED, telemetry, "default"
 
@@ -200,14 +186,7 @@ class VerifyNode(Node):
         new_payload = state.payload.model_copy(deep=True)
         new_payload.verification = sim_metrics
 
-        telemetry = TelemetryRecord(
-            prompt_tokens=0,
-            completion_tokens=0,
-            total_tokens=0,
-            cost_usd=0.0,
-            latency_ms=4.2,
-            model_name="static_ast_engine",
-        )
+        telemetry = TelemetryRecord.internal("static_ast_engine", 4.2)
 
         routing_key = "pass" if syntax_ok else "fail"
         return new_payload, NodeStatus.COMPLETED, telemetry, routing_key
@@ -228,14 +207,7 @@ class HumanApprovalNode(Node):
     ) -> tuple[StatePayload, NodeStatus, TelemetryRecord, str | None]:
         logger.info(f"[{self.name}] Evaluating Human-in-the-Loop review status...")
 
-        telemetry = TelemetryRecord(
-            prompt_tokens=0,
-            completion_tokens=0,
-            total_tokens=0,
-            cost_usd=0.0,
-            latency_ms=0.5,
-            model_name="hitl_gateway",
-        )
+        telemetry = TelemetryRecord.internal("hitl_gateway", 0.5)
 
         feedbacks = state.payload.feedback_history
         # If no feedback has been injected since the last verify step, pause
@@ -333,14 +305,7 @@ class SelfImproveNode(Node):
             new_payload.metadata.get("self_improvement_iteration", 0) + 1
         )
 
-        telemetry = TelemetryRecord(
-            prompt_tokens=resp.usage.prompt_tokens,
-            completion_tokens=resp.usage.completion_tokens,
-            total_tokens=resp.usage.total_tokens,
-            cost_usd=resp.usage.estimated_cost_usd,
-            latency_ms=resp.latency_ms,
-            model_name=resp.model,
-        )
+        telemetry = TelemetryRecord.from_llm_response(resp)
 
         return new_payload, NodeStatus.COMPLETED, telemetry, "default"
 
@@ -363,14 +328,7 @@ class DeployPromoteNode(Node):
             telemetry_timestamp := "2026-08-25T00:00:00Z"
         )
 
-        telemetry = TelemetryRecord(
-            prompt_tokens=0,
-            completion_tokens=0,
-            total_tokens=0,
-            cost_usd=0.0,
-            latency_ms=1.1,
-            model_name="promotion_engine",
-        )
+        telemetry = TelemetryRecord.internal("promotion_engine", 1.1)
 
         return new_payload, NodeStatus.COMPLETED, telemetry, "default"
 
@@ -519,9 +477,7 @@ class Supervisor:
             status=NodeStatus.PENDING,
             payload=initial_payload,
             step_index=0,
-            telemetry=TelemetryRecord(
-                model_name="supervisor_init", latency_ms=0.1
-            ),
+            telemetry=TelemetryRecord.internal("supervisor_init", 0.1),
         )
         self.store.append_state(root_record)
 
@@ -554,9 +510,7 @@ class Supervisor:
                 status=NodeStatus.RUNNING,
                 payload=new_payload,
                 step_index=latest_state.step_index + 1,
-                telemetry=TelemetryRecord(
-                    model_name="human_intervention", latency_ms=0.1
-                ),
+                telemetry=TelemetryRecord.internal("human_intervention", 0.1),
             )
             current_state = self.store.append_state(resume_state)
 

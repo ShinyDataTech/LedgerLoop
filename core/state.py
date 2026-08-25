@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -61,6 +61,42 @@ class HumanFeedback(BaseModel):
     )
 
 
+class TokenUsageLike(Protocol):
+    """Token usage fields required to create telemetry."""
+
+    @property
+    def prompt_tokens(self) -> int:
+        ...
+
+    @property
+    def completion_tokens(self) -> int:
+        ...
+
+    @property
+    def total_tokens(self) -> int:
+        ...
+
+    @property
+    def estimated_cost_usd(self) -> float:
+        ...
+
+
+class LLMResponseLike(Protocol):
+    """LLM response fields required to create telemetry."""
+
+    @property
+    def usage(self) -> TokenUsageLike:
+        ...
+
+    @property
+    def latency_ms(self) -> float:
+        ...
+
+    @property
+    def model(self) -> str:
+        ...
+
+
 class TelemetryRecord(BaseModel):
     """Observability metrics recorded during node execution."""
 
@@ -70,6 +106,23 @@ class TelemetryRecord(BaseModel):
     cost_usd: float = 0.0
     latency_ms: float = 0.0
     model_name: str = "default"
+
+    @classmethod
+    def from_llm_response(cls, response: LLMResponseLike) -> TelemetryRecord:
+        """Create telemetry from a normalized LLM response."""
+        return cls(
+            prompt_tokens=response.usage.prompt_tokens,
+            completion_tokens=response.usage.completion_tokens,
+            total_tokens=response.usage.total_tokens,
+            cost_usd=response.usage.estimated_cost_usd,
+            latency_ms=response.latency_ms,
+            model_name=response.model,
+        )
+
+    @classmethod
+    def internal(cls, model_name: str, latency_ms: float) -> TelemetryRecord:
+        """Create telemetry for non-LLM internal operations."""
+        return cls(model_name=model_name, latency_ms=latency_ms)
 
 
 class StatePayload(BaseModel):
@@ -304,9 +357,7 @@ class SQLiteStateStore:
             node_name="RollbackBranch",
             status=NodeStatus.ROLLED_BACK,
             payload=new_payload,
-            telemetry=TelemetryRecord(
-                model_name="supervisor_internal", latency_ms=0.5
-            ),
+            telemetry=TelemetryRecord.internal("supervisor_internal", 0.5),
             step_index=next_step,
         )
         return self.append_state(rollback_record)
@@ -369,4 +420,3 @@ def init_db(db_path: str | Path = "artifacts/ledgerloop_demo.db") -> SQLiteState
     and applies append-only schema, indexes, and immutability triggers.
     """
     return SQLiteStateStore(db_path=db_path)
-
