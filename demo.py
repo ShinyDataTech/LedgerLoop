@@ -57,11 +57,13 @@ async def main() -> None:
     print_banner("LoopGraph Supervisor: Autonomous Fintech RSI Strategy Lifecycle", "=")
 
     db_file = Path("artifacts/ledgerloop_demo.db")
-    if db_file.exists():
-        try:
-            db_file.unlink()
-        except Exception:
-            pass
+    try:
+        db_file.unlink(missing_ok=True)
+    except OSError as exc:
+        raise SystemExit(
+            f"Cannot reset demo ledger '{db_file}': {exc}. "
+            "Remove or fix permissions on the file and re-run."
+        ) from exc
 
     # 1. Initialize SQLite State Store (Append-Only Event Ledger)
     store = SQLiteStateStore(db_path=db_file)
