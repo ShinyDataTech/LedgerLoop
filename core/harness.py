@@ -121,6 +121,31 @@ class LLMHarness(ABC):
         """Verify provider availability and connectivity."""
         pass
 
+    @staticmethod
+    def _validate_structured_response(
+        response_model: type[T],
+        response: LLMResponse,
+        content: str | None = None,
+    ) -> tuple[T, LLMResponse]:
+        """Validate JSON response content against a Pydantic model."""
+        response_content = response.content if content is None else content
+        validated = response_model.model_validate_json(response_content)
+        return validated, response
+
+    @staticmethod
+    async def _http_endpoint_is_healthy(
+        url: str,
+        timeout_seconds: float,
+        headers: dict[str, str] | None = None,
+    ) -> bool:
+        """Return whether an HTTP health endpoint responds successfully."""
+        try:
+            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                response = await client.get(url, headers=headers)
+                return response.status_code == 200
+        except Exception:
+            return False
+
 
 class DeepSeekHarness(LLMHarness):
     """DeepSeek Harness (DSH) Adapter.
@@ -257,9 +282,9 @@ class DeepSeekHarness(LLMHarness):
         cleaned_json_str = self._extract_json_substring(response.content)
 
         try:
-            parsed_data = json.loads(cleaned_json_str)
-            validated_obj = response_model.model_validate(parsed_data)
-            return validated_obj, response
+            return self._validate_structured_response(
+                response_model, response, cleaned_json_str
+            )
         except Exception as err:
             logger.warning(
                 f"Failed to parse LLM structured output directly: {err}. Attempting sanitization."
@@ -271,15 +296,11 @@ class DeepSeekHarness(LLMHarness):
         """Check DeepSeek API connection or simulation readiness."""
         if self.mock_mode:
             return True
-        try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                res = await client.get(
-                    f"{self.base_url}/models",
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                )
-                return res.status_code == 200
-        except Exception:
-            return False
+        return await self._http_endpoint_is_healthy(
+            f"{self.base_url}/models",
+            5.0,
+            {"Authorization": f"Bearer {self.api_key}"},
+        )
 
     def _extract_json_substring(self, text: str) -> str:
         """Strip markdown code block fences and isolate JSON payload."""
@@ -569,16 +590,12 @@ class OllamaHarness(LLMHarness):
             ),
         )
         resp = await self.generate(messages, temperature=temperature, **kwargs)
-        parsed = json.loads(resp.content)
-        return response_model.model_validate(parsed), resp
+        return self._validate_structured_response(response_model, resp)
 
     async def health_check(self) -> bool:
-        try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                res = await client.get(f"{self.base_url}/api/tags")
-                return res.status_code == 200
-        except Exception:
-            return False
+        return await self._http_endpoint_is_healthy(
+            f"{self.base_url}/api/tags", 3.0
+        )
 
 
 class MockLLMHarness(LLMHarness):
@@ -612,8 +629,7 @@ class MockLLMHarness(LLMHarness):
         **kwargs: Any,
     ) -> tuple[T, LLMResponse]:
         resp = await self.generate(messages, temperature=temperature, **kwargs)
-        data = json.loads(resp.content)
-        return response_model.model_validate(data), resp
+        return self._validate_structured_response(response_model, resp)
 
     async def health_check(self) -> bool:
         return True
