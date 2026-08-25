@@ -11,13 +11,20 @@ Validates:
 
 from __future__ import annotations
 
+import stat
 import sqlite3
+from typing import Any
+
 import pytest
 from pathlib import Path
+from pydantic import BaseModel
 
 from core.harness import (
     DeepSeekHarness,
+    HarnessError,
+    HarnessResponseError,
     LLMMessage,
+    LLMResponse,
     MockLLMHarness,
     Role,
     TokenUsage,
@@ -144,6 +151,44 @@ async def test_harness_adapter_neutrality() -> None:
     assert "custom_mock" in mock_resp.content
 
 
+def test_deepseek_requires_api_key_without_mock_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify that DeepSeekHarness does not infer simulation from missing credentials."""
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    with pytest.raises(HarnessError, match="DEEPSEEK_API_KEY.*mock_mode=True"):
+        DeepSeekHarness()
+
+
+def test_deepseek_rejects_non_local_http_base_url() -> None:
+    """Verify that DeepSeek credentials cannot be sent to a remote HTTP endpoint."""
+    with pytest.raises(HarnessError, match="must use https"):
+        DeepSeekHarness(api_key="test-key", base_url="http://api.example.com/v1")
+
+
+@pytest.mark.asyncio
+async def test_generate_structured_rejects_unparseable_response() -> None:
+    """Verify that malformed structured output is rejected instead of fabricated."""
+
+    class ResponseModel(BaseModel):
+        value: str
+
+    class GarbageHarness(DeepSeekHarness):
+        async def generate(
+            self,
+            messages: list[LLMMessage],
+            temperature: float | None = None,
+            max_tokens: int | None = None,
+            **kwargs: Any,
+        ) -> LLMResponse:
+            return LLMResponse(content="not json", model="test")
+
+    harness = GarbageHarness(mock_mode=True)
+    with pytest.raises(HarnessResponseError, match="response length"):
+        await harness.generate_structured([], ResponseModel)
+
+
 @pytest.mark.asyncio
 async def test_hitl_pause_and_resume_lifecycle(temp_db: SQLiteStateStore) -> None:
     """Test that execution halts at HumanApprovalNode and resumes when feedback is injected."""
@@ -256,6 +301,7 @@ async def test_auto_database_initialization_and_isolation(tmp_path: Path) -> Non
     # Call init_db - must auto-create directory and initialize schema/triggers
     store = init_db(db_path=nested_db_path)
     assert nested_db_path.exists()
+    assert stat.S_IMODE(nested_db_path.stat().st_mode) == 0o600
 
     # Verify tables, indexes, and triggers exist in the newly created database
     with store._get_connection() as conn:
@@ -282,3 +328,39 @@ async def test_auto_database_initialization_and_isolation(tmp_path: Path) -> Non
     assert fetched is not None
     assert fetched.payload.prompt == "Test Auto-Init"
 
+
+@pytest.mark.asyncio
+async def test_replayed_human_feedback_is_consumed_once(
+    temp_db: SQLiteStateStore,
+) -> None:
+    """Verify that replaying the same feedback object does not route it twice."""
+    feedback = HumanFeedback(
+        decision=FeedbackDecision.APPROVE,
+        feedback_text="Approved once.",
+        reviewer_id="tester",
+    )
+    state = StateRecord(
+        graph_run_id="replay-test",
+        parent_state_id=None,
+        node_name="HumanApproval",
+        status=NodeStatus.RUNNING,
+        payload=StatePayload(feedback_history=[feedback, feedback]),
+        step_index=0,
+    )
+    node = HumanApprovalNode()
+
+    first_payload, first_status, _, first_route = await node.execute(
+        state, MockLLMHarness()
+    )
+    assert first_status == NodeStatus.COMPLETED
+    assert first_route == "approved"
+    assert first_payload.metadata["consumed_feedback_ids"] == [feedback.feedback_id]
+
+    replay_state = state.model_copy(
+        deep=True, update={"payload": first_payload}
+    )
+    _, replay_status, _, replay_route = await node.execute(
+        replay_state, MockLLMHarness()
+    )
+    assert replay_status == NodeStatus.WAITING_FOR_HUMAN
+    assert replay_route == "pause"

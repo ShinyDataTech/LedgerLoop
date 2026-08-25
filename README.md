@@ -117,7 +117,7 @@ We implement the **Adapter Pattern** via an abstract base class `LLMHarness`. Th
 #### Key Technical Capabilities:
 1. **DeepSeekHarness (DSH)**: Native OpenAI-compatible asynchronous HTTP client (`httpx.AsyncClient`) with exponential backoff and jitter for handling HTTP 429 / 5xx rate limits.
 2. **Deterministic Token & Cost Accounting**: Automatically calculates exact USD cost based on DeepSeek-V3 pricing ($0.14/1M prompt tokens, $0.28/1M completion tokens).
-3. **High-Fidelity Synthetic Mock Fallback**: When `DEEPSEEK_API_KEY` is not present, `DeepSeekHarness` switches to an intelligent contextual simulation mode. This allows unit tests, benchmarks, and demos to run offline with zero configuration while being 100% ready for production keys.
+3. **Explicit High-Fidelity Synthetic Mock Mode**: `DeepSeekHarness` supports an intelligent contextual simulation mode when callers explicitly pass `mock_mode=True`, allowing unit tests, benchmarks, and demos to run offline without weakening production behavior.
 
 #### Consequences
 - **Positive**: Switching between DeepSeek, Ollama, OpenAI, vLLM, or Mock harnesses requires changing a single dependency injection line.
@@ -238,6 +238,14 @@ final_state = await supervisor.resume("run-101", human_feedback=feedback)
 #### Consequences
 - **Positive**: Enterprise-grade scalability; zero resource consumption during review delays; crash-safe across server restarts.
 - **Trade-off**: Requires callers to maintain a reference to `graph_run_id` for resumption.
+
+---
+
+### Security Model
+
+- `Supervisor.resume` and `Supervisor.rollback` perform no authentication or authorization. Any caller that can invoke them can inject an `APPROVE` decision and promote to production; the embedding application must authenticate and authorize reviewers and bind `reviewer_id` to a verified identity.
+- The append-only guarantee is enforced only by SQLite triggers, which any process with write access to the database file can `DROP`. There is no cryptographic hash-chain or signature over records, so the ledger is tamper-evident only against accidental mutation.
+- LLM-generated code is only AST-parsed by `VerifyNode`, never executed or sandboxed. Do not execute it without a sandbox.
 
 ---
 

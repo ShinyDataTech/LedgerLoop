@@ -7,6 +7,7 @@ Enforces event sourcing, immutability triggers, tree-based parent linkage, and r
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -52,10 +53,11 @@ class FeedbackDecision(str, Enum):
 class HumanFeedback(BaseModel):
     """Payload representing out-of-band human intervention."""
 
+    feedback_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     decision: FeedbackDecision
     feedback_text: str
     modifications: dict[str, Any] = Field(default_factory=dict)
-    reviewer_id: str = "human_operator"
+    reviewer_id: str
     timestamp: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
@@ -143,6 +145,15 @@ class SQLiteStateStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
+        for path in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        ):
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
 
     def _get_connection(self) -> sqlite3.Connection:
         """Establish a SQLite connection with foreign keys and WAL mode enabled."""
@@ -369,4 +380,3 @@ def init_db(db_path: str | Path = "artifacts/ledgerloop_demo.db") -> SQLiteState
     and applies append-only schema, indexes, and immutability triggers.
     """
     return SQLiteStateStore(db_path=db_path)
-
