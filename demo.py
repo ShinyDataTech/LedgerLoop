@@ -68,7 +68,7 @@ async def main() -> None:
     print(f"[+] Initialized SQLite Immutable State Ledger at: {db_file}")
 
     # 2. Initialize DeepSeek Harness (DSH)
-    # Uses DEEPSEEK_API_KEY if present; otherwise runs in high-fidelity mock simulation mode
+    # Uses DEEPSEEK_API_KEY if present; otherwise explicitly enables mock mode
     harness = DeepSeekHarness(
         model="deepseek-chat",
         temperature=0.3,

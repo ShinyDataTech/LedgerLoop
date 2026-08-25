@@ -16,6 +16,7 @@ import time
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Any, TypeVar
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, Field
@@ -23,6 +24,14 @@ from pydantic import BaseModel, Field
 logger = logging.getLogger("LoopGraph.Harness")
 
 T = TypeVar("T", bound=BaseModel)
+
+
+class HarnessError(RuntimeError):
+    """Base error for LLM harness failures."""
+
+
+class HarnessResponseError(HarnessError):
+    """Error raised when an LLM response cannot be safely validated."""
 
 
 class Role(str, Enum):
@@ -127,7 +136,7 @@ class DeepSeekHarness(LLMHarness):
 
     Supports DeepSeek-V3 / DeepSeek-R1 inference via OpenAI-compatible endpoints.
     Features robust retry logic with exponential backoff and jitter, token tracking,
-    and a high-fidelity synthetic mock fallback when DEEPSEEK_API_KEY is not set.
+    and an explicit high-fidelity synthetic mock mode.
     """
 
     def __init__(
@@ -139,18 +148,30 @@ class DeepSeekHarness(LLMHarness):
         timeout_seconds: float = 60.0,
         max_retries: int = 3,
         mock_mode: bool = False,
+        max_response_chars: int = 200_000,
     ) -> None:
         self.api_key = api_key or os.getenv("DEEPSEEK_API_KEY")
         self.base_url = base_url.rstrip("/")
+        parsed_url = urlsplit(self.base_url)
+        local_hosts = {"localhost", "127.0.0.1", "::1"}
+        if not parsed_url.hostname:
+            raise HarnessError("DeepSeekHarness base_url must include a hostname.")
+        if parsed_url.scheme != "https" and not (
+            parsed_url.scheme == "http" and parsed_url.hostname in local_hosts
+        ):
+            raise HarnessError(
+                "DeepSeekHarness base_url must use https; http is only allowed for localhost, 127.0.0.1, or ::1."
+            )
         self.model = model
         self.default_temperature = temperature
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
-        self.mock_mode = mock_mode or (not bool(self.api_key))
+        self.mock_mode = mock_mode
+        self.max_response_chars = max_response_chars
 
-        if self.mock_mode and not mock_mode and not self.api_key:
-            logger.info(
-                "No DEEPSEEK_API_KEY detected. DeepSeekHarness operating in High-Fidelity Synthetic Simulation Mode."
+        if not self.mock_mode and not self.api_key:
+            raise HarnessError(
+                "DEEPSEEK_API_KEY is required; set DEEPSEEK_API_KEY or pass mock_mode=True."
             )
 
     async def generate(
@@ -205,6 +226,11 @@ class DeepSeekHarness(LLMHarness):
                             raw_response=data,
                         )
                     elif resp.status_code in (429, 500, 502, 503, 504):
+                        last_exception = httpx.HTTPStatusError(
+                            f"DeepSeek API returned retryable HTTP {resp.status_code}.",
+                            request=resp.request,
+                            response=resp,
+                        )
                         backoff = (2**attempt) + random.uniform(0.1, 0.5)
                         logger.warning(
                             f"DeepSeek API HTTP {resp.status_code}. Retrying in {backoff:.2f}s (attempt {attempt + 1}/{self.max_retries})"
@@ -221,9 +247,11 @@ class DeepSeekHarness(LLMHarness):
                 await asyncio.sleep(backoff)
 
         logger.error(
-            f"DeepSeek API call failed after {self.max_retries} attempts: {last_exception}. Falling back to simulation."
+            f"DeepSeek API call failed after {self.max_retries} attempts: {last_exception}."
         )
-        return await self._simulate_deepseek_generation(messages, temp, start_time)
+        raise HarnessError(
+            f"DeepSeek API call failed after {self.max_retries} attempts."
+        ) from last_exception
 
     async def generate_structured(
         self,
@@ -254,6 +282,11 @@ class DeepSeekHarness(LLMHarness):
         response = await self.generate(
             augmented_messages, temperature=temperature, **kwargs
         )
+        if len(response.content) > self.max_response_chars:
+            raise HarnessResponseError(
+                f"LLM response length {len(response.content)} exceeds max_response_chars "
+                f"{self.max_response_chars}."
+            )
         cleaned_json_str = self._extract_json_substring(response.content)
 
         try:
@@ -301,16 +334,18 @@ class DeepSeekHarness(LLMHarness):
     def _salvage_schema_instance(
         self, model_cls: type[T], raw_text: str
     ) -> T:
-        """Construct a minimal valid instance if JSON parsing suffered severe formatting issues."""
-        try:
-            left = raw_text.find("{")
-            right = raw_text.rfind("}")
-            if left != -1 and right != -1 and right > left:
+        """Retry validation against the outermost JSON object in raw text."""
+        left = raw_text.find("{")
+        right = raw_text.rfind("}")
+        if left != -1 and right != -1 and right > left:
+            try:
                 return model_cls.model_validate_json(raw_text[left : right + 1])
-        except Exception:
-            pass
-        return model_cls.model_construct(
-            summary="Extracted from raw text", content=raw_text
+            except Exception as err:
+                raise HarnessResponseError(
+                    f"Unable to validate LLM structured output; response length {len(raw_text)}."
+                ) from err
+        raise HarnessResponseError(
+            f"Unable to parse LLM structured output; response length {len(raw_text)}."
         )
 
     async def _simulate_deepseek_generation(

@@ -6,6 +6,8 @@ with immutable event-sourcing SQLite backend and harness-neutral adapter archite
 
 from core.harness import (
     DeepSeekHarness,
+    HarnessError,
+    HarnessResponseError,
     LLMHarness,
     LLMMessage,
     LLMResponse,
@@ -43,6 +45,8 @@ __all__ = [
     # Harness
     "LLMHarness",
     "DeepSeekHarness",
+    "HarnessError",
+    "HarnessResponseError",
     "MockLLMHarness",
     "OllamaHarness",
     "LLMMessage",

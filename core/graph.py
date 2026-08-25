@@ -243,11 +243,11 @@ class HumanApprovalNode(Node):
 
         # Check if feedback was already consumed by an earlier transition
         consumed_feedback_ids = state.payload.metadata.get(
-            "consumed_feedback_timestamps", []
+            "consumed_feedback_ids", []
         )
         has_new_feedback = (
             last_feedback is not None
-            and last_feedback.timestamp.isoformat() not in consumed_feedback_ids
+            and last_feedback.feedback_id not in consumed_feedback_ids
         )
 
         if not has_new_feedback or last_feedback is None:
@@ -263,11 +263,9 @@ class HumanApprovalNode(Node):
 
         # Record consumed feedback
         new_payload = state.payload.model_copy(deep=True)
-        if "consumed_feedback_timestamps" not in new_payload.metadata:
-            new_payload.metadata["consumed_feedback_timestamps"] = []
-        new_payload.metadata["consumed_feedback_timestamps"].append(
-            last_feedback.timestamp.isoformat()
-        )
+        if "consumed_feedback_ids" not in new_payload.metadata:
+            new_payload.metadata["consumed_feedback_ids"] = []
+        new_payload.metadata["consumed_feedback_ids"].append(last_feedback.feedback_id)
 
         if last_feedback.decision == FeedbackDecision.APPROVE:
             logger.info(
